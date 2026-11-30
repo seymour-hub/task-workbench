@@ -153,3 +153,32 @@ def test_context_compaction_is_ignored():
         "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below."
     )
     assert not is_context_compaction("T0031任务重新启动")
+
+
+def test_near_duplicate_marker_reuses_task(db, monkeypatch):
+    from app.models import Task
+    from app.schemas import TaskCreate
+    from app.services.task_service import create_task
+
+    existing = create_task(db, TaskCreate(title="KDevSec中文命名方案"))
+    db.add(SyncState(key="agent_marker_cursor.message_id", value="0"))
+    db.add(SessionCache(id="session-near", source="feishu", chat_id="oc_test"))
+    db.add(
+        MessageCache(
+            hermes_message_id=4001,
+            session_id="session-near",
+            role="assistant",
+            content="命名建议如下。\n[[WB_START: 知识库中文命名]]",
+            content_hash="hash-near",
+            timestamp=time.time(),
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(intent_service, "send_text", lambda *args, **kwargs: {"ok": True})
+
+    result = intent_service.scan_agent_markers(db)
+
+    assert result["starts"] == 0
+    assert result["reused"] == 1
+    assert db.query(Task).count() == 1
+    assert db.query(Task).one().id == existing.id

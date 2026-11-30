@@ -7,7 +7,7 @@ import time
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from ..ai.deduper import normalize_title
+from ..ai.deduper import find_similar, normalize_title
 from ..ingest.normalizer import unwrap_user_text
 from ..models import (
     Deliverable,
@@ -144,6 +144,12 @@ def _create_task_from_start(
         .order_by(Task.id)
         .limit(1)
     )
+    if duplicate is None:
+        similar_id, _, _score = find_similar(db, title, threshold=60)
+        if similar_id:
+            candidate = db.get(Task, similar_id)
+            if candidate is not None and candidate.deleted_at is None:
+                duplicate = candidate
     if duplicate:
         message_ids = payload.get("message_ids") or []
         duplicate.source_message_ids = list(

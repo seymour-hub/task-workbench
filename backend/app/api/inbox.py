@@ -294,7 +294,7 @@ def accept_item(
         if segment and segment.task_id:
             existing_task = db.get(Task, segment.task_id)
         if existing_task is None or existing_task.deleted_at is not None:
-            similar_id, _, _score = find_similar(db, title, threshold=64)
+            similar_id, _, _score = find_similar(db, title, threshold=60)
             if similar_id:
                 existing_task = db.get(Task, similar_id)
         if existing_task is not None and existing_task.deleted_at is None:
