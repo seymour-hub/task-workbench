@@ -11,8 +11,9 @@ from sqlalchemy import select
 from ..ai.extractor import extract_pending, pending_segment_count
 from ..db import get_bool_setting, get_int_setting, get_setting, session_scope
 from ..ingest.sync_service import sync_now
-from ..models import DeliverableRoot, InboxItem
+from ..models import DeliverableRoot, InboxItem, Segment, Task
 from .file_service import scan_root
+from .task_link_service import apply_pending_inbox_to_task
 from .notify_service import (
     send_digest,
     send_due_reminder,
@@ -61,9 +62,22 @@ def _extract_job() -> None:
 
 
 def _inbox_cleanup_job() -> None:
-    """Archive stale candidates so the inbox stays small and useful."""
+    """Apply candidates for linked segments and archive stale leftovers."""
     with session_scope() as db:
-        cutoff = time.time() - 7 * 86_400
+        segment_ids = select(InboxItem.segment_id).where(
+            InboxItem.status == "pending", InboxItem.segment_id.is_not(None)
+        )
+        applied = 0
+        for segment in db.scalars(select(Segment).where(Segment.id.in_(segment_ids))):
+            if not segment.task_id:
+                continue
+            task = db.get(Task, segment.task_id)
+            if task is None or task.deleted_at is not None:
+                continue
+            counts = apply_pending_inbox_to_task(db, task, segment.id)
+            applied += sum(counts.values())
+
+        cutoff = time.time() - 3 * 86_400
         items = list(
             db.scalars(
                 select(InboxItem).where(
@@ -77,10 +91,14 @@ def _inbox_cleanup_job() -> None:
             item.reviewed_at = time.time()
             item.payload = {
                 **(item.payload or {}),
-                "reject_reason": "过期归档：7 天未处理且未关联任务",
+                "reject_reason": "过期归档：3 天未处理且未关联任务",
             }
-        if items:
-            logger.info("inbox cleanup: archived %d stale items", len(items))
+        if applied or items:
+            logger.info(
+                "inbox cleanup: applied %d candidates, archived %d stale items",
+                applied,
+                len(items),
+            )
 
 
 def _file_scan_job() -> None:
