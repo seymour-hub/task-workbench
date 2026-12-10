@@ -3,10 +3,10 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from ..models import MessageCache, Segment
+from ..models import InboxItem, MessageCache, Segment
 
 GAP_SECONDS = 2 * 60 * 60
 MAX_MESSAGES = 80
@@ -107,6 +107,16 @@ def rebuild_segments(db: Session, session_id: str) -> int:
     )
     cutoff = int(done_end or 0)
 
+    stale_ids = select(Segment.id).where(
+        Segment.session_id == session_id,
+        Segment.extract_status.in_(["pending", "failed"]),
+    )
+    # Inbox history keeps its payload even if the segment is rebuilt.
+    db.execute(
+        update(InboxItem)
+        .where(InboxItem.segment_id.in_(stale_ids))
+        .values(segment_id=None)
+    )
     db.execute(
         delete(Segment).where(
             Segment.session_id == session_id,
