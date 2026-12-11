@@ -61,8 +61,23 @@ def _extract_job() -> None:
             logger.info("extract: %s", result)
 
 
+def _file_outputs_job() -> None:
+    """File outputs Hermes left in the stray buckets and register finished documents."""
+    from .task_outputs import file_stray_outputs
+
+    with session_scope() as db:
+        try:
+            result = file_stray_outputs(db)
+        except Exception:  # noqa: BLE001 - logged, retried on the next run
+            logger.exception("could not file outputs left outside their task folder")
+        else:
+            if result["moved"] or result["registered"]:
+                logger.info("filed outputs: %s", result)
+
+
 def _inbox_cleanup_job() -> None:
     """Apply candidates for linked segments and archive stale leftovers."""
+    _file_outputs_job()
     with session_scope() as db:
         segment_ids = select(InboxItem.segment_id).where(
             InboxItem.status == "pending", InboxItem.segment_id.is_not(None)

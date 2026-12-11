@@ -921,6 +921,7 @@ def scan_agent_markers(
                         "code": task.code,
                         "title": task.title,
                         "folder": getattr(task, "_folder", ""),
+                        "filed": getattr(task, "_filed", 0),
                     }
                 )
             elif kind == "DONE":
@@ -974,6 +975,8 @@ def scan_agent_markers(
                 lines.append(f"新增 {item['code']}《{item['title']}》")
                 if item.get("folder"):
                     lines.append(f"📁 {item['folder']}")
+                if item.get("filed"):
+                    lines.append(f"已归档 {item['filed']} 个产出文件")
             for item in finished:
                 lines.append(f"完成 {item['code']}《{item['title']}》")
             send_text(

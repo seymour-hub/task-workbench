@@ -127,11 +127,34 @@ def _mark_segment_linked(db: Session, task: Task, session_id: str, message_id: i
     apply_pending_inbox_to_task(db, task, segment.id)
 
 
+def _concise_title(title: str, limit: int = 40) -> str:
+    """The code and the folder carry this title: one clause, at most `limit` chars."""
+    title = re.sub(r"\s+", " ", title).strip()
+    if len(title) <= limit:
+        return title
+    head = title[:limit]
+    cut = max(head.rfind(mark) for mark in "，,。；;、 ")
+    if cut >= 8:
+        return head[:cut].rstrip("，,。；;、 ")
+    return head.rstrip("，,。；;、 ")
+
+
+def _file_outputs(db: Session) -> dict[str, int]:
+    """Hermes writes the files before the task has a folder; file them now."""
+    from .task_outputs import file_stray_outputs
+
+    try:
+        return file_stray_outputs(db)
+    except Exception:  # noqa: BLE001 - filing must not get in the way of the task
+        logger.exception("could not file outputs left outside their task folder")
+        return {"moved": 0, "registered": 0, "tasks": 0}
+
+
 def _create_task_from_start(
     db: Session, confirmation: PendingConfirmation, *, notify: bool = True
 ) -> Task:
     payload = confirmation.payload or {}
-    title = str(payload.get("title") or "未命名任务").strip()[:300]
+    title = _concise_title(str(payload.get("title") or "未命名任务").strip()[:300])
 
     # Exact duplicate of an existing task (including finished ones): reuse it
     # instead of creating a second task with the same name.
@@ -174,6 +197,8 @@ def _create_task_from_start(
         if folder:
             setattr(duplicate, "_folder", str(folder))
         setattr(duplicate, "_reused", True)
+        if payload.get("chat_id"):
+            _file_outputs(db)
         return duplicate
 
     me = db.scalar(select(Member).where(Member.is_me.is_(True)).limit(1))
@@ -263,11 +288,16 @@ def _create_task_from_start(
         )
     )
     db.flush()
+    filed = _file_outputs(db) if payload.get("chat_id") else {"registered": 0}
+    setattr(task, "_filed", filed["registered"])
     if notify:
         folder_line = f"\n📁 {getattr(task, '_folder', '')}" if getattr(task, "_folder", "") else ""
+        filed_line = (
+            f"\n已归档 {filed['registered']} 个产出文件" if filed["registered"] else ""
+        )
         send_text(
             db,
-            f"✅ 已加入工作台\n{task.code}《{task.title}》{folder_line}\n后续进展会自动累积到这个任务。",
+            f"✅ 已加入工作台\n{task.code}《{task.title}》{folder_line}{filed_line}\n后续进展会自动累积到这个任务。",
             kind="task_confirm",
             title="任务已加入",
         )
@@ -348,13 +378,17 @@ def _complete_task(
             created_at=ended_at,
         )
     )
+    filed = _file_outputs(db)
     marked = _mark_final_versions(db, task, hint)
     db.flush()
     if notify:
+        filed_line = (
+            f"\n已归档 {filed['registered']} 个产出文件。" if filed["registered"] else ""
+        )
         send_text(
             db,
             f"✅ 已完成《{task.title}》\n结束时间：{time.strftime('%Y-%m-%d %H:%M', time.localtime(ended_at))}\n"
-            f"已标记 {marked} 个最终版文件。",
+            f"已标记 {marked} 个最终版文件。{filed_line}",
             kind="task_confirm",
             title="任务已完成",
         )

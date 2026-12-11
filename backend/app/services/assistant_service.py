@@ -397,6 +397,19 @@ async def answer_clarify(
 # ---------------------------------------------------------------- watcher
 
 
+def _index_task_outputs(task_id: int, since: float) -> None:
+    """Register the finished documents a run produced in its task's folder."""
+    from .task_outputs import register_new_outputs
+
+    try:
+        with session_scope() as db:
+            task = db.get(Task, task_id)
+            if task is not None and task.deleted_at is None:
+                register_new_outputs(db, task, since)
+    except Exception as exc:  # noqa: BLE001 - the next scan registers them instead
+        logger.warning("could not register outputs of task %s: %s", task_id, exc.__class__.__name__)
+
+
 def _rescan_outputs() -> None:
     """Index files the run produced so they show up in the file views."""
     from .file_service import scan_root
@@ -450,6 +463,8 @@ def _record_finish(
 async def conclude_from_event(run_id: str, status: str, output: str) -> None:
     """A page watching the run saw it end: record that now, not at the next poll."""
     bound = False
+    task_id: int | None = None
+    since = 0.0
     try:
         with session_scope() as db:
             binding = db.scalar(
@@ -458,12 +473,15 @@ async def conclude_from_event(run_id: str, status: str, output: str) -> None:
             if binding is None:
                 return
             bound = binding.task_id is not None
+            task_id, since = binding.task_id, binding.run_started_at or 0
             _record_finish(db, binding, status, output)
     except Exception as exc:  # noqa: BLE001 - the watcher records the outcome instead
         logger.warning("could not record run %s from its event stream: %s", run_id, exc.__class__.__name__)
         return
-    if bound:
-        asyncio.get_running_loop().run_in_executor(None, _rescan_outputs)
+    if bound and task_id is not None:
+        asyncio.get_running_loop().run_in_executor(
+            None, _index_task_outputs, task_id, since or time.time() - 3600
+        )
 
 
 async def _watch(run_id: str) -> None:
@@ -471,6 +489,8 @@ async def _watch(run_id: str) -> None:
     unreachable = failures = 0
     while True:
         finished = bound = False
+        task_id: int | None = None
+        since = 0.0
         try:
             with session_scope() as db:
                 binding = db.scalar(
@@ -500,6 +520,7 @@ async def _watch(run_id: str) -> None:
                     binding.last_status = status
                 finished = status is not None and not is_active(status)
                 if finished:
+                    task_id, since = binding.task_id, binding.run_started_at or 0
                     summary = ""
                     task = db.get(Task, binding.task_id) if binding.task_id else None
                     if status == "completed" and task is not None and task.deleted_at is None:
@@ -517,9 +538,11 @@ async def _watch(run_id: str) -> None:
         if not finished:
             await asyncio.sleep(_POLL_SECONDS)
             continue
-        if bound:
-            # Runs do not wait for this: only refresh the file index afterwards.
-            asyncio.get_running_loop().run_in_executor(None, _rescan_outputs)
+        if bound and task_id is not None:
+            # Runs do not wait for this: only register the files afterwards.
+            asyncio.get_running_loop().run_in_executor(
+                None, _index_task_outputs, task_id, since or time.time() - 3600
+            )
         return
 
 

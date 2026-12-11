@@ -115,6 +115,7 @@ def test_watcher_records_a_finished_run(db, monkeypatch):
     monkeypatch.setattr(service.hermes_client, "run_status", fake_status)
     monkeypatch.setattr(service, "_last_assistant_text", fake_last_text)
     monkeypatch.setattr(service, "_rescan_outputs", lambda: None)
+    monkeypatch.setattr(service, "_index_task_outputs", lambda task_id, since: None)
     task = create_task(db, TaskCreate(title="执行中的任务"))
     db.commit()
     db.add(AssistantSession(hermes_session_id="api_1", task_id=task.id, title="t", active_run_id="run_1", last_status="started"))
@@ -205,6 +206,8 @@ def test_watcher_survives_a_busy_database(db, monkeypatch):
     monkeypatch.setattr(service.hermes_client, "run_status", fake_status)
     monkeypatch.setattr(service, "_last_assistant_text", fake_last_text)
     monkeypatch.setattr(service, "_rescan_outputs", lambda: None)
+    # Runs in a worker thread against the real database; not part of this test.
+    monkeypatch.setattr(service, "_index_task_outputs", lambda task_id, since: None)
     monkeypatch.setattr(service, "_POLL_SECONDS", 0.05)
     db.add(AssistantSession(hermes_session_id="api_1", task_id=None, title="t", active_run_id="run_x", last_status="started"))
     db.commit()
