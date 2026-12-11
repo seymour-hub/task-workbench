@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import config
 from .api import (
+    assistant,
     calendar,
     dashboard,
     files,
@@ -29,6 +30,7 @@ from .api import (
     workflow,
 )
 from .db import init_db
+from .services import assistant_service
 from .services.scheduler import shutdown_scheduler, start_scheduler
 
 
@@ -60,9 +62,11 @@ logger = logging.getLogger(__name__)
 async def lifespan(_app: FastAPI):
     init_db()
     logger.info("workbench db ready: %s", config.DB_PATH)
+    assistant_service.resume_watchers()
     if os.environ.get("WORKBENCH_NO_SCHEDULER") != "1":
         start_scheduler()
     yield
+    await assistant_service.shutdown_watchers()
     shutdown_scheduler()
 
 
@@ -104,6 +108,7 @@ for router in (
     settings.router,
     sync.router,
     workflow.router,
+    assistant.router,
 ):
     app.include_router(router, prefix="/api")
 

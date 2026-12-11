@@ -3,6 +3,7 @@ import AppShell from "./components/layout/AppShell";
 import { loadPrivateExtensions } from "./lib/extensions";
 import { TaskDrawerProvider } from "./components/tasks/TaskDrawerContext";
 import DashboardPage from "./pages/DashboardPage";
+import AssistantPage from "./pages/AssistantPage";
 import TasksPage from "./pages/TasksPage";
 import BoardPage from "./pages/BoardPage";
 import ProjectsPage from "./pages/ProjectsPage";
@@ -22,6 +23,7 @@ export default function App() {
       <Routes>
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
+          <Route path="assistant" element={<AssistantPage />} />
           <Route path="tasks" element={<TasksPage />} />
           <Route path="board" element={<BoardPage />} />
           <Route path="projects" element={<ProjectsPage />} />

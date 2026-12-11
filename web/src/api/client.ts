@@ -1,7 +1,11 @@
 import type {
+  AssistantMessage,
+  AssistantSession,
+  AssistantStatus,
   CalendarItem,
   DashboardSummary,
   Deliverable,
+  FeishuMirror,
   FileRoot,
   IndexedFile,
   InboxItem,
@@ -227,4 +231,26 @@ export const api = {
     request<{ items: any[] }>(`/sources/sessions${query({ limit })}`),
   segments: (status?: string) =>
     request<{ items: any[] }>(`/segments${query({ status })}`),
+
+  // AI 助手：对话由本机 Hermes 执行
+  assistantStatus: () => request<AssistantStatus>("/assistant/status"),
+  assistantSessions: () =>
+    request<{ items: AssistantSession[]; feishu: FeishuMirror | null }>("/assistant/sessions"),
+  assistantCreateSession: (payload: { task_id?: number; title?: string }) =>
+    request<AssistantSession>("/assistant/sessions", { method: "POST", body: JSON.stringify(payload) }),
+  assistantDeleteSession: (sessionId: string) =>
+    request<void>(`/assistant/sessions/${sessionId}`, { method: "DELETE" }),
+  assistantMessages: (sessionId: string) =>
+    request<{ items: AssistantMessage[]; session: AssistantSession | null; readonly: boolean }>(
+      `/assistant/sessions/${sessionId}/messages`,
+    ),
+  assistantSend: (sessionId: string, payload: { text: string; images?: string[] }) =>
+    request<{ run_id: string; status: string }>(`/assistant/sessions/${sessionId}/runs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  assistantStop: (runId: string) =>
+    request<{ run_id: string; status: string }>(`/assistant/runs/${runId}/stop`, { method: "POST" }),
+  assistantApproval: (runId: string, payload: { choice: string; request_id?: string | null }) =>
+    request<unknown>(`/assistant/runs/${runId}/approval`, { method: "POST", body: JSON.stringify(payload) }),
 };

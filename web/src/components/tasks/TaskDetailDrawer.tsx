@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
+  Bot,
   CalendarRange,
   CheckCircle2,
   CircleDot,
@@ -89,6 +91,7 @@ export default function TaskDetailDrawer({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const [tab, setTab] = useState(initialTab || "timeline");
   const [title, setTitle] = useState("");
   const [comment, setComment] = useState("");
@@ -360,6 +363,15 @@ export default function TaskDetailDrawer({
                   <Sparkles size={11} /> 飞书自动创建
                 </span>
               ) : null}
+              <button
+                className="ml-auto flex items-center gap-1 rounded-lg border border-brand-500/30 bg-brand-500/10 px-2 py-1 text-[11.5px] text-brand-300 transition hover:bg-brand-500/20"
+                onClick={() => {
+                  onClose();
+                  navigate(`/assistant?open=${task.id}`);
+                }}
+              >
+                <Bot size={13} /> AI 对话
+              </button>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-mist-500">
               <span>

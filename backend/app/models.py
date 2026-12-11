@@ -310,6 +310,22 @@ class PendingConfirmation(Base):
     reply_text: Mapped[str | None] = mapped_column(Text)
 
 
+class AssistantSession(Base):
+    """Workbench-side binding between a task and its Hermes conversation."""
+
+    __tablename__ = "assistant_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    hermes_session_id: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    active_run_id: Mapped[str | None] = mapped_column(String(80))
+    run_started_at: Mapped[float | None] = mapped_column(Float)
+    last_status: Mapped[str | None] = mapped_column(String(30))
+    last_activity_at: Mapped[float] = mapped_column(Float, default=now)
+    created_at: Mapped[float] = mapped_column(Float, default=now)
+
+
 class Setting(Base):
     __tablename__ = "settings"
 

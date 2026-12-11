@@ -1,12 +1,14 @@
 import { useMemo, useState } from "react";
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   BarChart3,
   Bell,
+  Bot,
   CalendarDays,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns3,
@@ -16,6 +18,7 @@ import {
   LayoutDashboard,
   ListTodo,
   Menu,
+  MoreHorizontal,
   RefreshCw,
   Search,
   Settings,
@@ -38,20 +41,27 @@ type NavItem = {
 
 const NAV: NavItem[] = [
   { to: "/", label: "工作台", icon: LayoutDashboard, end: true },
+  { to: "/assistant", label: "AI 助手", icon: Bot },
   { to: "/tasks", label: "我的任务", icon: ListTodo },
   { to: "/board", label: "任务看板", icon: Columns3 },
   { to: "/projects", label: "项目管理", icon: FolderKanban },
-  { to: "/calendar", label: "日程日历", icon: CalendarDays },
-  { to: "/team", label: "团队协作", icon: Users },
   { to: "/stats", label: "统计报表", icon: BarChart3 },
   { to: "/files", label: "文件资料", icon: FolderOpen },
-  { to: "/notifications", label: "消息通知", icon: Bell },
   { to: "/settings", label: "设置", icon: Settings },
+];
+
+// Kept but folded away: single-user modules with little real data.
+const MORE: NavItem[] = [
+  { to: "/calendar", label: "日程日历", icon: CalendarDays },
+  { to: "/team", label: "团队协作", icon: Users },
+  { to: "/notifications", label: "消息通知", icon: Bell },
 ];
 
 export default function AppShell() {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const [keyword, setKeyword] = useState("");
 
@@ -96,6 +106,7 @@ export default function AppShell() {
     refetchInterval: 60_000,
   });
 
+  const moreActive = MORE.some((item) => location.pathname.startsWith(item.to));
   const inboxCount =
     (dashboard.data?.inbox_pending ?? 0) +
     (dashboard.data?.confirmations_pending ?? 0);
@@ -179,6 +190,36 @@ export default function AppShell() {
               </span>
             ) : null}
           </NavLink>
+          <button
+            className="nav-item w-full"
+            onClick={() => setMoreOpen((value) => !value)}
+            title="日程日历、团队协作、消息通知"
+          >
+            <MoreHorizontal size={18} strokeWidth={1.8} />
+            <span className="flex-1">更多</span>
+            <ChevronDown
+              size={14}
+              className={cn("text-mist-500 transition", (moreOpen || moreActive) && "rotate-180")}
+            />
+          </button>
+          {moreOpen || moreActive
+            ? MORE.map((item) => {
+                const Icon = item.icon || Sparkles;
+                return (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    onClick={() => setMobileOpen(false)}
+                    className={({ isActive }) =>
+                      cn("nav-item pl-9", isActive && "nav-item-active")
+                    }
+                  >
+                    <Icon size={16} strokeWidth={1.8} />
+                    <span className="flex-1">{item.label}</span>
+                  </NavLink>
+                );
+              })
+            : null}
         </nav>
 
         <div className="mt-4 rounded-2xl border border-brand-500/20 bg-gradient-to-br from-brand-500/20 via-ink-800 to-ink-850 p-4">

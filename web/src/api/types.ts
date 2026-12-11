@@ -272,3 +272,58 @@ export interface SyncStatus {
   last_sync_error: string | null;
   schema_fingerprint: string | null;
 }
+
+export type AssistantStatus = {
+  url: string;
+  key_present: boolean;
+  reachable: boolean;
+  version: string | null;
+  error?: string | null;
+};
+
+export type AssistantSession = {
+  session_id: string;
+  task_id: number | null;
+  task_code: string | null;
+  task_title: string | null;
+  task_status: string | null;
+  title: string;
+  bound: boolean;
+  running: boolean;
+  active_run_id: string | null;
+  last_status: string | null;
+  message_count: number | null;
+  exists: boolean;
+  last_activity_at: number | null;
+  created_at: number | null;
+};
+
+export type AssistantMessage = {
+  role: "user" | "assistant" | "tool";
+  id: string;
+  text: string;
+  tool?: string;
+  timestamp?: number | null;
+  images?: string[];
+};
+
+export type FeishuMirror = {
+  session_id: string;
+  title: string;
+  message_count: number;
+  last_activity_at: number | null;
+};
+
+export type AssistantRunEvent =
+  | { type: "delta"; text: string }
+  | { type: "tool"; state: "started" | "completed" | "error"; id: string; tool: string; preview: string }
+  | {
+      type: "approval";
+      request_id: string | null;
+      command: string;
+      description: string;
+      choices: string[];
+    }
+  | { type: "done"; status: string; output: string; interrupted: boolean; error: string | null }
+  | { type: "error"; message: string | null }
+  | { type: "closed" };

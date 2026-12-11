@@ -256,3 +256,24 @@ html.dock-mode .project-stats {
 html.dock-mode .project-progress {
   margin-top: 8px;
 }
+
+/* AI 助手：聊天区占满视口剩余高度（68px 顶栏 + 上下内边距） */
+.assistant-root {
+  height: calc(100vh - 108px);
+}
+
+@media (min-width: 768px) {
+  .assistant-root {
+    height: calc(100vh - 116px);
+  }
+}
+
+html.dock-mode .assistant-root {
+  height: calc(100vh / 0.92 - 108px);
+}
+
+@media (min-width: 768px) {
+  html.dock-mode .assistant-root {
+    height: calc(100vh / 0.92 - 116px);
+  }
+}
