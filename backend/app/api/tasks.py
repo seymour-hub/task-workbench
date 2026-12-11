@@ -21,6 +21,7 @@ from ..schemas import (
     TaskUpdate,
 )
 from ..services import task_service
+from ..services.task_codes import release_code
 
 router = APIRouter(tags=["tasks"])
 board_router = APIRouter(prefix="/board", tags=["board"])
@@ -101,6 +102,7 @@ def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db)
 def delete_task(task_id: int, db: Session = Depends(get_db)):
     task = _get_task(db, task_id)
     task.deleted_at = time.time()
+    release_code(task)
     db.add(
         TaskEvent(task_id=task.id, type="deleted", actor="me", note="任务已删除")
     )

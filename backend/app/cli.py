@@ -44,6 +44,8 @@ def main() -> int:
     merge_parser.add_argument("--target", type=int, required=True)
     merge_parser.add_argument("--sources", required=True, help="逗号分隔的任务 id")
     merge_parser.add_argument("--note", default=None)
+    compact_parser = sub.add_parser("compact-codes", help="把活动任务编号紧凑为连续的 T0001..T000N")
+    compact_parser.add_argument("--apply", action="store_true", help="执行（默认只列出会改哪些编号）")
     sub.add_parser("status", help="查看同步与抽取状态")
 
     notify_parser = sub.add_parser("test-notify", help="发送飞书测试通知")
@@ -86,6 +88,10 @@ def main() -> int:
             _print(merge_tasks(db, args.target, source_ids, note=args.note))
         elif args.command == "test-notify":
             _print(test_send(db, args.text))
+        elif args.command == "compact-codes":
+            from .services.task_codes import compact_task_codes
+
+            _print(compact_task_codes(db, apply=args.apply))
         elif args.command == "status":
             from .ingest.sync_service import sync_status
 

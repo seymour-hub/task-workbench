@@ -19,7 +19,7 @@ from ..models import (
 )
 from ..ai.deduper import normalize_title
 from ..schemas import TaskCreate, TaskUpdate
-from .task_codes import next_task_code
+from .task_codes import next_task_code, release_code
 from .task_folders import ensure_task_folder
 
 STATUS_LABELS = {
@@ -487,6 +487,7 @@ def merge_tasks(
             moved_deliverables += 1
         source.deleted_at = time.time()
         source.status = "cancelled"
+        release_code(source)
 
     db.flush()
 
