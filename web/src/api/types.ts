@@ -324,6 +324,29 @@ export type AssistantRunEvent =
       description: string;
       choices: string[];
     }
+  | {
+      type: "clarify";
+      request_id: string | null;
+      question: string;
+      choices: string[];
+      multi_select: boolean;
+    }
+  | { type: "settled"; kind: string }
   | { type: "done"; status: string; output: string; interrupted: boolean; error: string | null }
   | { type: "error"; message: string | null }
   | { type: "closed" };
+
+export type AssistantRunInfo = {
+  run_id: string;
+  status: string;
+  active: boolean;
+  pending_controls: Array<{
+    kind: string;
+    prompt_id?: string | null;
+    command?: string;
+    description?: string;
+    choices?: string[];
+    question?: string;
+    multi_select?: boolean;
+  }>;
+};

@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Bot,
   Check,
+  FolderPlus,
   ImagePlus,
   Loader2,
   Lock,
@@ -24,7 +25,9 @@ import type {
   AssistantSession,
 } from "../api/types";
 import { cn, timeAgo } from "../lib/format";
+import { newTaskTitle } from "../lib/assistant";
 import MarkdownLite from "../lib/markdownLite";
+import { CATEGORIES } from "../lib/taxonomy";
 
 const FEISHU = "feishu";
 const MAX_IMAGES = 6;
@@ -43,6 +46,7 @@ type ToolActivity = {
   detail?: string;
 };
 type Approval = Extract<AssistantRunEvent, { type: "approval" }>;
+type Clarify = Extract<AssistantRunEvent, { type: "clarify" }>;
 type Live = {
   sessionId: string | null;
   runId: string | null;
@@ -50,6 +54,7 @@ type Live = {
   text: string;
   tools: ToolActivity[];
   approval: Approval | null;
+  clarify: Clarify | null;
   error: string | null;
 };
 const IDLE: Live = {
@@ -59,6 +64,7 @@ const IDLE: Live = {
   text: "",
   tools: [],
   approval: null,
+  clarify: null,
   error: null,
 };
 
@@ -146,10 +152,14 @@ export default function AssistantPage() {
   const queryClient = useQueryClient();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [listOpen, setListOpen] = useState(false);
+  const [newOpen, setNewOpen] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newCategory, setNewCategory] = useState("其他");
   const [input, setInput] = useState("");
   const [images, setImages] = useState<string[]>([]);
   const [live, setLive] = useState<Live>(IDLE);
   const [optimistic, setOptimistic] = useState<{ sessionId: string; text: string } | null>(null);
+  const [clarifyInput, setClarifyInput] = useState("");
   const [streamRun, setStreamRun] = useState<string | null>(null);
   const handled = useRef<Set<string>>(new Set());
   const fresh = useRef<Set<string>>(new Set());
@@ -175,11 +185,13 @@ export default function AssistantPage() {
   const current = items.find((item) => item.session_id === activeId) ?? null;
   const online = status.data?.reachable ?? false;
 
+  // The Feishu mirror is selected by a placeholder; its messages belong to the real session id.
+  const messagesSessionId = readonly ? feishu?.session_id ?? null : activeId;
   const messages = useQuery({
-    queryKey: ["assistant", "messages", activeId],
-    queryFn: () => api.assistantMessages(activeId as string),
-    enabled: !!activeId,
-    refetchInterval: readonly ? 15_000 : false,
+    queryKey: ["assistant", "messages", messagesSessionId],
+    queryFn: () => api.assistantMessages(messagesSessionId as string),
+    enabled: !!messagesSessionId,
+    refetchInterval: 15_000,
   });
 
   // Entry from a task: /assistant?open=<task id> opens (or creates) its conversation.
@@ -234,6 +246,30 @@ export default function AssistantPage() {
     );
     let settled = false;
     let sawDone = false;
+    // The prompt may have been raised before this page started following the run.
+    api.assistantRun(streamRun).then((info) => {
+      const control = (info.pending_controls ?? [])[0];
+      if (!control) return;
+      if (control.kind === "approval") {
+        const card: Approval = {
+          type: "approval",
+          request_id: control.prompt_id ?? null,
+          command: control.command ?? "",
+          description: control.description ?? "",
+          choices: control.choices ?? ["once", "deny"],
+        };
+        setLive((state) => (state.runId === streamRun && !state.approval ? { ...state, approval: card } : state));
+      } else if (control.kind === "clarify") {
+        const card: Clarify = {
+          type: "clarify",
+          request_id: control.prompt_id ?? null,
+          question: control.question ?? "",
+          choices: control.choices ?? [],
+          multi_select: Boolean(control.multi_select),
+        };
+        setLive((state) => (state.runId === streamRun && !state.clarify ? { ...state, clarify: card } : state));
+      }
+    }).catch(() => undefined);
     (async () => {
       try {
         const response = await fetch(`/api/assistant/runs/${streamRun}/events`, {
@@ -271,6 +307,11 @@ export default function AssistantPage() {
                 });
               } else if (event.type === "approval") {
                 setLive((state) => ({ ...state, approval: event }));
+              } else if (event.type === "clarify") {
+                setLive((state) => ({ ...state, clarify: event }));
+              } else if (event.type === "settled") {
+                // Answered or timed out elsewhere: drop the card.
+                setLive((state) => ({ ...state, approval: null, clarify: null }));
               } else if (event.type === "error") {
                 setLive((state) => ({
                   ...state,
@@ -348,6 +389,21 @@ export default function AssistantPage() {
       toast.info("上一条还在执行，请等它结束或先停止");
       return;
     }
+    // A first message that opens a new task makes this conversation that task's.
+    if (current && !current.bound && !(messages.data?.items ?? []).length) {
+      const taskName = newTaskTitle(text);
+      if (taskName) {
+        try {
+          const task = await api.assistantConvertSession(sessionId, { title: taskName });
+          toast.success(`已建立任务 ${task.task_code}《${task.task_title}》，产物会归入该任务`);
+          void queryClient.invalidateQueries({ queryKey: ["assistant", "sessions"] });
+          void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+        } catch (error) {
+          toast.error(`建立任务失败：${(error as Error).message}`);
+          return;
+        }
+      }
+    }
     const attached = images;
     setInput("");
     setImages([]);
@@ -369,13 +425,56 @@ export default function AssistantPage() {
     }
   };
 
-  const newChat = async () => {
+  const openSession = async (payload: {
+    as_task?: boolean;
+    title?: string;
+    category?: string;
+  }) => {
     try {
-      const session = await api.assistantCreateSession({});
+      const session = await api.assistantCreateSession(payload);
       fresh.current.add(session.session_id);
       setActiveId(session.session_id);
       setListOpen(false);
+      setNewOpen(false);
+      setNewTitle("");
       await queryClient.invalidateQueries({ queryKey: ["assistant", "sessions"] });
+      if (session.task_code) {
+        toast.success(`已建立任务 ${session.task_code}《${session.task_title}》`);
+        void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+        void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      }
+    } catch (error) {
+      toast.error((error as Error).message);
+    }
+  };
+
+  const newTaskChat = (title: string) => {
+    if (title.trim().length < 2) {
+      toast.error("请填写任务名称");
+      return;
+    }
+    void openSession({ as_task: true, title: title.trim(), category: newCategory });
+  };
+
+  // A loose conversation becomes a task's conversation and is named after the task.
+  const convertToTask = async () => {
+    if (!current || !activeId || current.bound || readonly) return;
+    const firstUser = (messages.data?.items ?? []).find((message) => message.role === "user")?.text ?? "";
+    const answer = window.prompt(
+      "这个任务叫什么名字？",
+      firstUser.replace(/\s+/g, " ").slice(0, 30) || current.title,
+    );
+    if (answer === null) return;
+    if (answer.trim().length < 2) {
+      toast.error("任务名称太短");
+      return;
+    }
+    try {
+      const session = await api.assistantConvertSession(activeId, { title: answer.trim() });
+      toast.success(`已建立任务 ${session.task_code}《${session.task_title}》`);
+      await queryClient.invalidateQueries({ queryKey: ["assistant", "sessions"] });
+      await queryClient.invalidateQueries({ queryKey: ["assistant", "messages", activeId] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -415,6 +514,20 @@ export default function AssistantPage() {
     }
   };
 
+  const answerClarify = async (answer: string) => {
+    if (!live.runId || !answer.trim()) return;
+    try {
+      await api.assistantClarify(live.runId, {
+        answer: answer.trim(),
+        request_id: live.clarify?.request_id ?? null,
+      });
+      setLive((state) => ({ ...state, clarify: null }));
+      setClarifyInput("");
+    } catch (error) {
+      toast.error((error as Error).message);
+    }
+  };
+
   const title = readonly
     ? "飞书长会话"
     : current?.bound
@@ -442,7 +555,10 @@ export default function AssistantPage() {
       >
         <div className="flex items-center gap-2 border-b border-ink-700/60 px-3 py-3">
           <p className="flex-1 text-[14px] font-semibold text-mist-100">对话</p>
-          <button className="btn-primary h-8 px-2.5 text-[12px]" onClick={() => void newChat()}>
+          <button
+            className={cn("btn-primary h-8 px-2.5 text-[12px]", newOpen && "bg-brand-400")}
+            onClick={() => setNewOpen((value) => !value)}
+          >
             <Plus size={14} /> 新对话
           </button>
           <button
@@ -452,6 +568,41 @@ export default function AssistantPage() {
             <X size={16} />
           </button>
         </div>
+        {newOpen ? (
+          <div className="space-y-2 border-b border-ink-700/60 px-3 py-3">
+            <input
+              value={newTitle}
+              onChange={(event) => setNewTitle(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) newTaskChat(newTitle);
+              }}
+              placeholder="任务名称，例如：西江华府楼盘介绍"
+              className="h-9 w-full rounded-lg border border-ink-700 bg-ink-850 px-2.5 text-[13px] text-mist-100 outline-none placeholder:text-mist-600 focus:border-brand-500/60"
+            />
+            <div className="flex gap-2">
+              <select
+                value={newCategory}
+                onChange={(event) => setNewCategory(event.target.value)}
+                className="h-8 min-w-0 flex-1 rounded-lg border border-ink-700 bg-ink-850 px-2 text-[12px] text-mist-300 outline-none"
+              >
+                {CATEGORIES.map((item) => (
+                  <option key={item.name} value={item.name}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+              <button className="btn-primary h-8 shrink-0 px-2.5 text-[12px]" onClick={() => newTaskChat(newTitle)}>
+                建任务并开始
+              </button>
+            </div>
+            <button
+              className="text-[12px] text-mist-500 transition hover:text-mist-300"
+              onClick={() => void openSession({})}
+            >
+              不建任务，只开一个临时对话
+            </button>
+          </div>
+        ) : null}
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {sessions.isLoading ? (
             <p className="px-2 py-3 text-[12px] text-mist-500">加载中…</p>
@@ -513,7 +664,7 @@ export default function AssistantPage() {
               ) : null}
               {!items.length && !feishu ? (
                 <p className="px-2 py-3 text-[12px] leading-5 text-mist-500">
-                  还没有对话。在任务详情里点「AI 对话」，会为该任务建立专属会话。
+                  还没有对话。点「新对话」可以直接建一个任务；在任务详情里点「AI 对话」会打开该任务的会话。
                 </p>
               ) : null}
             </>
@@ -536,17 +687,41 @@ export default function AssistantPage() {
             <p className="text-[11.5px] text-mist-500">
               {readonly
                 ? "此会话归飞书，在这里只能查看；要发言请到飞书"
-                : executing
-                  ? "正在执行，关掉页面任务也会继续"
+                : current && !current.bound
+                  ? "临时对话：第一句以「新任务」开头，或点「转为任务」，产物就会归入该任务"
+                  : shownLive?.approval || shownLive?.clarify
+                    ? "Hermes 在等你确认，超时会按拒绝处理"
+                    : executing
+                      ? "正在执行，关掉页面任务也会继续"
                   : current?.last_status && ["failed", "lost", "unknown"].includes(current.last_status)
                     ? "上次执行没有正常结束"
                     : "由本机 Hermes 执行，关掉页面任务也会继续"}
             </p>
           </div>
           {executing ? (
-            <span className="pill flex items-center gap-1 border border-brand-500/30 bg-brand-500/10 text-brand-300">
-              <Loader2 size={11} className="animate-spin" /> 执行中
+            <span
+              className={cn(
+                "pill flex items-center gap-1",
+                shownLive?.approval || shownLive?.clarify
+                  ? "border border-amber-500/40 bg-amber-500/10 text-amber-200"
+                  : "border border-brand-500/30 bg-brand-500/10 text-brand-300",
+              )}
+            >
+              {shownLive?.approval || shownLive?.clarify ? (
+                <>
+                  <AlertTriangle size={11} /> 等待你的确认
+                </>
+              ) : (
+                <>
+                  <Loader2 size={11} className="animate-spin" /> 执行中
+                </>
+              )}
             </span>
+          ) : null}
+          {current && !current.bound && !executing ? (
+            <button className="btn-ghost h-8 px-2.5 text-[12px]" onClick={() => void convertToTask()}>
+              <FolderPlus size={13} /> 转为任务
+            </button>
           ) : null}
           {executing ? (
             <button className="btn-ghost h-8 px-2.5 text-[12px]" onClick={() => void stop()}>
@@ -580,17 +755,32 @@ export default function AssistantPage() {
               </div>
               <p className="text-[14px] font-medium text-mist-100">在工作台里直接给 Hermes 派活</p>
               <p className="max-w-[360px] text-[12.5px] leading-5 text-mist-500">
-                每个任务有专属会话，Hermes 会知道任务编号和交付物目录。在任务详情里点「AI 对话」即可开始，或者先开一个临时对话。
+                每个任务有专属会话，Hermes 会知道任务编号和交付物目录。在任务详情里点「AI 对话」即可开始，也可以在这里直接新建一个任务。
               </p>
-              <button className="btn-primary mt-1" onClick={() => void newChat()}>
-                <Plus size={15} /> 新对话
-              </button>
+              <div className="mt-1 flex flex-wrap justify-center gap-2">
+                <button
+                  className="btn-primary"
+                  onClick={() => {
+                    const name = window.prompt("任务名称");
+                    if (name !== null) newTaskChat(name);
+                  }}
+                >
+                  <Plus size={15} /> 新建任务并对话
+                </button>
+                <button className="btn-ghost" onClick={() => void openSession({})}>
+                  临时对话
+                </button>
+              </div>
             </div>
           ) : (
             <div className="flex flex-col gap-3">
               {!messages.data ? (
                 <p className="text-[12.5px] text-mist-500">
-                  {messages.isError ? "消息加载失败，稍后自动重试" : "加载中…"}
+                  {messages.isError
+                    ? online
+                      ? "消息加载失败，稍后自动重试"
+                      : "Hermes 网关未连接，恢复后会自动加载"
+                    : "加载中…"}
                 </p>
               ) : !messages.data.items.length && !shownLive && !optimistic ? (
                 <p className="py-10 text-center text-[12.5px] text-mist-500">
@@ -624,7 +814,7 @@ export default function AssistantPage() {
                         ) : null}
                       </div>
                     </div>
-                  ) : shownLive.running && !shownLive.approval ? (
+                  ) : shownLive.running && !shownLive.approval && !shownLive.clarify ? (
                     <p className="flex items-center gap-2 text-[12.5px] text-mist-500">
                       <Loader2 size={13} className="animate-spin" /> Hermes 正在处理…
                     </p>
@@ -657,6 +847,46 @@ export default function AssistantPage() {
                             {CHOICE_LABELS[choice] || choice}
                           </button>
                         ))}
+                      </div>
+                    </div>
+                  ) : null}
+                  {shownLive.clarify ? (
+                    <div className="rounded-xl border border-brand-500/30 bg-brand-500/10 p-3">
+                      <p className="text-[13px] font-medium text-brand-300">Hermes 想先确认一个问题</p>
+                      <p className="mt-2 whitespace-pre-wrap text-[13px] leading-5 text-mist-100">
+                        {shownLive.clarify.question}
+                      </p>
+                      {shownLive.clarify.choices.length ? (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {shownLive.clarify.choices.map((choice) => (
+                            <button
+                              key={choice}
+                              className="h-8 rounded-lg border border-ink-600 bg-ink-850 px-3 text-[12.5px] text-mist-100 transition hover:border-brand-500/50"
+                              onClick={() => void answerClarify(choice)}
+                            >
+                              {choice}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className="mt-2 flex gap-2">
+                        <input
+                          value={clarifyInput}
+                          onChange={(event) => setClarifyInput(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                              void answerClarify(clarifyInput);
+                            }
+                          }}
+                          placeholder="也可以直接输入你的回答"
+                          className="h-8 min-w-0 flex-1 rounded-lg border border-ink-700 bg-ink-850 px-2.5 text-[12.5px] text-mist-100 outline-none focus:border-brand-500/60"
+                        />
+                        <button
+                          className="btn-primary h-8 shrink-0 px-3 text-[12px]"
+                          onClick={() => void answerClarify(clarifyInput)}
+                        >
+                          回答
+                        </button>
                       </div>
                     </div>
                   ) : null}

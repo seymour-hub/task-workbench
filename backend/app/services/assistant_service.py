@@ -18,7 +18,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..db import get_setting, session_scope
-from ..models import AssistantSession, DeliverableRoot, SessionCache, Task, TaskEvent
+from ..models import (
+    AssistantSession,
+    DeliverableRoot,
+    Project,
+    SessionCache,
+    Task,
+    TaskEvent,
+)
+from ..schemas import TaskCreate
+from .task_service import create_task
 from . import hermes_client
 from .hermes_client import HermesError
 from .task_folders import ensure_task_folder
@@ -26,6 +35,10 @@ from .task_folders import ensure_task_folder
 logger = logging.getLogger(__name__)
 
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+# A first message that explicitly opens a new task, e.g. "新任务，做一份…".
+NEW_TASK_PATTERN = re.compile(
+    r"^\s*(?:新任务|新建任务|建立新任务|开始新任务)\s*[，,：:;；。\s]*([\s\S]+)"
+)
 STATUS_LABELS = {
     "todo": "待开始",
     "in_progress": "进行中",
@@ -34,6 +47,7 @@ STATUS_LABELS = {
 }
 _POLL_SECONDS = 4.0
 _UNREACHABLE_LIMIT = 45
+_GIVE_UP_AFTER = 10
 _watchers: dict[str, asyncio.Task] = {}
 
 
@@ -43,6 +57,19 @@ def valid_session_id(value: Any) -> bool:
 
 def is_active(status: Any) -> bool:
     return status in hermes_client.ACTIVE_STATUSES
+
+
+def new_task_title(text: str) -> str | None:
+    """The task name when a first message explicitly opens a new task, else None."""
+    match = NEW_TASK_PATTERN.match(text or "")
+    if not match:
+        return None
+    raw = match.group(1)
+    full = re.sub(r"\s+", " ", raw).strip(" ，,。；;")
+    # Only the first sentence becomes the name; the rest stays the instruction.
+    head = re.sub(r"\s+", " ", re.split(r"[。；;\n]", raw)[0]).strip(" ，,。；;")
+    title = head if len(head) >= 4 else full
+    return title[:40] if len(title) >= 2 else None
 
 
 # ---------------------------------------------------------------- connection
@@ -114,6 +141,11 @@ async def list_sessions(db: Session) -> list[dict[str, Any]]:
     except HermesError:
         # The gateway may be down: still show the bound sessions.
         remote = {b.hermes_session_id: {} for b in bindings}
+    for binding in bindings:
+        run_id = binding.active_run_id
+        if run_id and is_active(binding.last_status) and run_id not in _watchers:
+            # The watcher of this run is gone (restart, busy database): follow it again.
+            start_watcher(run_id)
     return [
         serialize_binding(db, b, remote.get(b.hermes_session_id))
         for b in bindings
@@ -163,6 +195,56 @@ async def create_free_session(db: Session, title: str = "") -> AssistantSession:
     binding = AssistantSession(hermes_session_id=session_id, task_id=None, title=name)
     db.add(binding)
     db.flush()
+    return binding
+
+
+def _new_task(
+    db: Session, title: str, category: str | None = None, *, started_at: float | None = None
+) -> Task:
+    other = db.scalar(select(Project).where(Project.name == "其他"))
+    return create_task(
+        db,
+        TaskCreate(
+            title=title.strip()[:300],
+            project_id=other.id if other else None,
+            status="in_progress" if started_at else "todo",
+            started_at=started_at,
+            category=(category or "其他").strip()[:40] or "其他",
+        ),
+        actor="me",
+        source_event="created",
+        source_excerpt="通过 AI 助手创建",
+    )
+
+
+async def create_task_session(
+    db: Session, title: str, category: str | None = None
+) -> AssistantSession:
+    """A new task and its conversation in one step."""
+    return await ensure_task_session(db, _new_task(db, title, category))
+
+
+async def convert_to_task(
+    db: Session, binding: AssistantSession, title: str, category: str | None = None
+) -> AssistantSession:
+    """Turn a loose conversation into a task's conversation and name it accordingly."""
+    if binding.task_id:
+        raise ValueError("这个会话已经属于一个任务")
+    title = title.strip()
+    if len(title) < 2:
+        raise ValueError("任务名称太短")
+    task = _new_task(
+        db, title, category, started_at=binding.created_at if binding.last_status else None
+    )
+    session_title = f"{task.code} {task.title}".strip()[:120]
+    binding.task_id = task.id
+    binding.title = session_title
+    db.flush()
+    try:
+        await hermes_client.rename_session(binding.hermes_session_id, session_title)
+    except HermesError as exc:
+        # The binding is what matters; a stale name in Hermes is only cosmetic.
+        logger.warning("could not rename Hermes session %s: %s", binding.hermes_session_id, exc)
     return binding
 
 
@@ -257,10 +339,59 @@ async def stop(db: Session, run_id: str) -> dict[str, Any]:
     return {"run_id": run_id, "status": result.get("status")}
 
 
+async def _pending_control(
+    run_id: str, kind: str, request_id: str | None = None
+) -> tuple[dict[str, Any], Any]:
+    """The prompt the run is parked on. Hermes matches an answer to the exact
+    prompt id and execution generation, so both are read from the run status."""
+    info = await hermes_client.run_status(run_id)
+    controls = [
+        control
+        for control in (info.get("pending_controls") or [])
+        if control.get("kind") == kind
+    ]
+    if request_id:
+        wanted = str(request_id)
+        controls = [
+            control
+            for control in controls
+            if str(control.get("prompt_id") or control.get("request_id") or "") == wanted
+        ]
+    if not controls:
+        raise HermesError(409, "没有待处理的确认（可能已超时）", "not_pending")
+    return controls[0], info.get("execution_generation")
+
+
 async def respond(
-    run_id: str, choice: str, request_id: str | None
+    run_id: str, choice: str, request_id: str | None = None
 ) -> dict[str, Any]:
-    return await hermes_client.respond_approval(run_id, choice, request_id)
+    control, generation = await _pending_control(run_id, "approval", request_id)
+    prompt_id = control.get("prompt_id") or control.get("request_id")
+    if generation is None:
+        body: dict[str, Any] = {"choice": choice}
+        if prompt_id:
+            body["request_id"] = prompt_id
+    else:
+        body = {
+            "request_id": prompt_id,
+            "execution_generation": generation,
+            "choice": choice,
+        }
+    return await hermes_client.respond_approval(run_id, body)
+
+
+async def answer_clarify(
+    run_id: str, answer: str, request_id: str | None = None
+) -> dict[str, Any]:
+    control, generation = await _pending_control(run_id, "clarify", request_id)
+    return await hermes_client.respond_clarify(
+        run_id,
+        {
+            "request_id": control.get("prompt_id") or control.get("request_id"),
+            "execution_generation": generation,
+            "answer": answer,
+        },
+    )
 
 
 # ---------------------------------------------------------------- watcher
@@ -270,15 +401,18 @@ def _rescan_outputs() -> None:
     """Index files the run produced so they show up in the file views."""
     from .file_service import scan_root
 
-    with session_scope() as db:
-        root = db.scalar(
-            select(DeliverableRoot).where(
-                DeliverableRoot.enabled.is_(True),
-                DeliverableRoot.label.like("%Hermes 输出%"),
+    try:
+        with session_scope() as db:
+            root = db.scalar(
+                select(DeliverableRoot).where(
+                    DeliverableRoot.enabled.is_(True),
+                    DeliverableRoot.label.like("%Hermes 输出%"),
+                )
             )
-        )
-        if root is not None:
-            scan_root(db, root)
+            if root is not None:
+                scan_root(db, root)
+    except Exception as exc:  # noqa: BLE001 - indexing is refreshed on the next scan anyway
+        logger.warning("could not refresh the file index after a run: %s", exc.__class__.__name__)
 
 
 async def _last_assistant_text(session_id: str) -> str:
@@ -316,56 +450,70 @@ def _record_finish(
 async def conclude_from_event(run_id: str, status: str, output: str) -> None:
     """A page watching the run saw it end: record that now, not at the next poll."""
     bound = False
-    with session_scope() as db:
-        binding = db.scalar(
-            select(AssistantSession).where(AssistantSession.active_run_id == run_id)
-        )
-        if binding is None:
-            return
-        bound = binding.task_id is not None
-        _record_finish(db, binding, status, output)
+    try:
+        with session_scope() as db:
+            binding = db.scalar(
+                select(AssistantSession).where(AssistantSession.active_run_id == run_id)
+            )
+            if binding is None:
+                return
+            bound = binding.task_id is not None
+            _record_finish(db, binding, status, output)
+    except Exception as exc:  # noqa: BLE001 - the watcher records the outcome instead
+        logger.warning("could not record run %s from its event stream: %s", run_id, exc.__class__.__name__)
+        return
     if bound:
         asyncio.get_running_loop().run_in_executor(None, _rescan_outputs)
 
 
 async def _watch(run_id: str) -> None:
     """Poll one run until it ends, then record the outcome on its binding."""
-    unreachable = 0
+    unreachable = failures = 0
     while True:
         finished = bound = False
-        with session_scope() as db:
-            binding = db.scalar(
-                select(AssistantSession).where(
-                    AssistantSession.active_run_id == run_id
+        try:
+            with session_scope() as db:
+                binding = db.scalar(
+                    select(AssistantSession).where(
+                        AssistantSession.active_run_id == run_id
+                    )
                 )
-            )
-            if binding is None:
-                return
-            bound = binding.task_id is not None
-            info: dict[str, Any]
-            try:
-                info = await hermes_client.run_status(run_id)
-            except HermesError as exc:
-                if exc.code == "unreachable" and unreachable + 1 < _UNREACHABLE_LIMIT:
-                    unreachable += 1
-                    info = {}
-                elif exc.status == 404:
-                    info = {"status": "lost"}
+                if binding is None:
+                    return
+                bound = binding.task_id is not None
+                info: dict[str, Any]
+                try:
+                    info = await hermes_client.run_status(run_id)
+                except HermesError as exc:
+                    if exc.code == "unreachable" and unreachable + 1 < _UNREACHABLE_LIMIT:
+                        unreachable += 1
+                        info = {}
+                    elif exc.status == 404:
+                        info = {"status": "lost"}
+                    else:
+                        logger.warning("assistant watcher: %s", exc)
+                        info = {"status": "unknown"}
                 else:
-                    logger.warning("assistant watcher: %s", exc)
-                    info = {"status": "unknown"}
-            else:
-                unreachable = 0
-            status = info.get("status")
-            if status:
-                binding.last_status = status
-            finished = status is not None and not is_active(status)
-            if finished:
-                summary = ""
-                task = db.get(Task, binding.task_id) if binding.task_id else None
-                if status == "completed" and task is not None and task.deleted_at is None:
-                    summary = await _last_assistant_text(binding.hermes_session_id)
-                _record_finish(db, binding, status, summary)
+                    unreachable = 0
+                status = info.get("status")
+                if status:
+                    binding.last_status = status
+                finished = status is not None and not is_active(status)
+                if finished:
+                    summary = ""
+                    task = db.get(Task, binding.task_id) if binding.task_id else None
+                    if status == "completed" and task is not None and task.deleted_at is None:
+                        summary = await _last_assistant_text(binding.hermes_session_id)
+                    _record_finish(db, binding, status, summary)
+            failures = 0
+        except Exception as exc:  # noqa: BLE001 - a busy database must not end the watch
+            # Nothing was committed, so the outcome is still unrecorded.
+            finished = bound = False
+            failures += 1
+            if failures >= _GIVE_UP_AFTER:
+                logger.error("assistant watcher gave up on %s", run_id, exc_info=True)
+                return
+            logger.warning("assistant watcher will retry for %s: %s", run_id, exc.__class__.__name__)
         if not finished:
             await asyncio.sleep(_POLL_SECONDS)
             continue
@@ -444,6 +592,17 @@ def client_event(payload: dict[str, Any]) -> dict[str, Any] | None:
             "description": str(payload.get("description") or "")[:600],
             "choices": list(payload.get("choices") or ["once", "deny"]),
         }
+    if kind == "clarify.request":
+        return {
+            "type": "clarify",
+            "request_id": payload.get("request_id") or payload.get("prompt_id"),
+            "question": str(payload.get("question") or "")[:1000],
+            "choices": [str(item) for item in (payload.get("choices") or []) if str(item).strip()][:12],
+            "multi_select": bool(payload.get("multi_select")),
+        }
+    if kind in ("approval.settled", "clarify.settled"):
+        # Answered or timed out elsewhere: drop the card.
+        return {"type": "settled", "kind": kind.split(".", 1)[0]}
     if kind in hermes_client.TERMINAL_EVENTS:
         return {
             "type": "done",
@@ -453,6 +612,10 @@ def client_event(payload: dict[str, Any]) -> dict[str, Any] | None:
             "error": payload.get("error"),
         }
     return None
+
+
+MEDIA_TAG = re.compile(r"MEDIA:[^\s]+", re.IGNORECASE)
+ATTACHMENT_RUN = re.compile(r"(?:\s*\[附件\])+")
 
 
 def _content_text(content: Any) -> str:
@@ -465,8 +628,11 @@ def _content_text(content: Any) -> str:
                 parts.append("[图片]")
             else:
                 parts.append(str(part.get("text") or ""))
-        return "".join(parts)
-    return content if isinstance(content, str) else ""
+        content = "".join(parts)
+    if not isinstance(content, str):
+        return ""
+    # Attachments Hermes sent are written as MEDIA:<path>; show a short marker instead.
+    return ATTACHMENT_RUN.sub("[附件] ", MEDIA_TAG.sub("[附件]", content)).rstrip()
 
 
 _TOOL_OUTPUT_PREFIX = re.compile(r'^\{\s*"output"\s*:\s*"')

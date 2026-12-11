@@ -18,7 +18,11 @@ from .. import config
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8642"
 VIRTUAL_MODEL = "hermes-agent"
-ACTIVE_STATUSES = frozenset({"started", "queued", "in_progress", "running", "pending"})
+ACTIVE_STATUSES = frozenset({
+    "started", "queued", "in_progress", "running", "pending",
+    # A run parked on the user is still running.
+    "waiting_for_approval", "waiting_for_clarify", "stopping",
+})
 TERMINAL_EVENTS = ("run.completed", "run.failed", "run.cancelled", "run.incomplete")
 
 
@@ -165,6 +169,10 @@ async def delete_session(session_id: str) -> None:
     await request("DELETE", f"/api/sessions/{session_id}")
 
 
+async def rename_session(session_id: str, title: str) -> None:
+    await request("PATCH", f"/api/sessions/{session_id}", {"title": title})
+
+
 async def list_sessions(limit: int = 100) -> list[dict[str, Any]]:
     data = await request("GET", f"/api/sessions?limit={limit}")
     return list(data.get("data", [])) if isinstance(data, dict) else []
@@ -192,8 +200,10 @@ async def create_run(
 ) -> dict[str, Any]:
     """Start a background run; Hermes keeps executing it after the caller disconnects."""
     if images:
-        content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
-        content += [{"type": "input_image", "image_url": url} for url in images]
+        # Chat Completions spelling: with the Responses spelling the first model
+        # call fails with a 422 and Hermes has to fall back to its vision tool.
+        content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        content += [{"type": "image_url", "image_url": {"url": url}} for url in images]
         user_input: Any = [{"role": "user", "content": content}]
     else:
         user_input = text
@@ -220,11 +230,12 @@ async def stop_run(run_id: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-async def respond_approval(
-    run_id: str, choice: str, request_id: str | None = None
-) -> dict[str, Any]:
-    body: dict[str, Any] = {"choice": choice}
-    if request_id:
-        body["request_id"] = request_id
+async def respond_approval(run_id: str, body: dict[str, Any]) -> dict[str, Any]:
     data = await request("POST", f"/v1/runs/{run_id}/approval", body)
+    return data if isinstance(data, dict) else {}
+
+
+async def respond_clarify(run_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """Answer a question the agent asked mid-run."""
+    data = await request("POST", f"/v1/runs/{run_id}/clarify", body)
     return data if isinstance(data, dict) else {}

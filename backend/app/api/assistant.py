@@ -39,7 +39,9 @@ def local_only(request: Request) -> None:
 
 class SessionCreate(BaseModel):
     task_id: int | None = None
-    title: str | None = Field(default=None, max_length=80)
+    title: str | None = Field(default=None, max_length=300)
+    as_task: bool = False
+    category: str | None = Field(default=None, max_length=40)
 
 
 class RunCreate(BaseModel):
@@ -49,6 +51,11 @@ class RunCreate(BaseModel):
 
 class ApprovalChoice(BaseModel):
     choice: str
+    request_id: str | None = None
+
+
+class ClarifyAnswer(BaseModel):
+    answer: str = Field(min_length=1, max_length=2000)
     request_id: str | None = None
 
 
@@ -92,10 +99,39 @@ async def create_session(
         if task is None or task.deleted_at is not None:
             raise HTTPException(status_code=404, detail="任务不存在")
         binding = await _call(service.ensure_task_session(db, task))
+    elif payload.as_task:
+        if len((payload.title or "").strip()) < 2:
+            raise HTTPException(status_code=400, detail="请填写任务名称")
+        binding = await _call(
+            service.create_task_session(db, payload.title or "", payload.category)
+        )
     else:
-        binding = await _call(service.create_free_session(db, payload.title or ""))
+        binding = await _call(service.create_free_session(db, (payload.title or "")[:80]))
     db.commit()
     return service.serialize_binding(db, binding, {"message_count": 0})
+
+
+@router.post("/sessions/{session_id}/task", status_code=201)
+async def convert_to_task(
+    session_id: str,
+    payload: SessionCreate,
+    db: Session = Depends(get_db),
+    _: None = Depends(local_only),
+):
+    """Make a loose conversation the conversation of a new task."""
+    binding = _binding(db, session_id)
+    if binding.task_id:
+        raise HTTPException(status_code=409, detail="这个会话已经属于一个任务")
+    if len((payload.title or "").strip()) < 2:
+        raise HTTPException(status_code=400, detail="请填写任务名称")
+    try:
+        binding = await _call(
+            service.convert_to_task(db, binding, payload.title or "", payload.category)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return service.serialize_binding(db, binding)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)
@@ -169,6 +205,14 @@ async def approval(run_id: str, payload: ApprovalChoice, _: None = Depends(local
     if payload.choice not in APPROVAL_CHOICES:
         raise HTTPException(status_code=400, detail="审批选项无效")
     return await _call(service.respond(run_id, payload.choice, payload.request_id))
+
+
+@router.post("/runs/{run_id}/clarify")
+async def clarify(run_id: str, payload: ClarifyAnswer, _: None = Depends(local_only)):
+    """Answer a question the agent asked while a run is waiting."""
+    if not service.valid_session_id(run_id):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return await _call(service.answer_clarify(run_id, payload.answer.strip(), payload.request_id))
 
 
 def _sse(data: dict[str, Any]) -> str:

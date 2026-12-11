@@ -1,5 +1,6 @@
 import type {
   AssistantMessage,
+  AssistantRunInfo,
   AssistantSession,
   AssistantStatus,
   CalendarItem,
@@ -236,8 +237,18 @@ export const api = {
   assistantStatus: () => request<AssistantStatus>("/assistant/status"),
   assistantSessions: () =>
     request<{ items: AssistantSession[]; feishu: FeishuMirror | null }>("/assistant/sessions"),
-  assistantCreateSession: (payload: { task_id?: number; title?: string }) =>
+  assistantCreateSession: (payload: {
+    task_id?: number;
+    title?: string;
+    as_task?: boolean;
+    category?: string;
+  }) =>
     request<AssistantSession>("/assistant/sessions", { method: "POST", body: JSON.stringify(payload) }),
+  assistantConvertSession: (sessionId: string, payload: { title: string; category?: string }) =>
+    request<AssistantSession>(`/assistant/sessions/${sessionId}/task`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   assistantDeleteSession: (sessionId: string) =>
     request<void>(`/assistant/sessions/${sessionId}`, { method: "DELETE" }),
   assistantMessages: (sessionId: string) =>
@@ -251,6 +262,9 @@ export const api = {
     }),
   assistantStop: (runId: string) =>
     request<{ run_id: string; status: string }>(`/assistant/runs/${runId}/stop`, { method: "POST" }),
+  assistantRun: (runId: string) => request<AssistantRunInfo>(`/assistant/runs/${runId}`),
   assistantApproval: (runId: string, payload: { choice: string; request_id?: string | null }) =>
     request<unknown>(`/assistant/runs/${runId}/approval`, { method: "POST", body: JSON.stringify(payload) }),
+  assistantClarify: (runId: string, payload: { answer: string; request_id?: string | null }) =>
+    request<unknown>(`/assistant/runs/${runId}/clarify`, { method: "POST", body: JSON.stringify(payload) }),
 };
