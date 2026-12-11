@@ -158,6 +158,13 @@ def test_intent_confirmation_roundtrip(db, monkeypatch):
 
     intent_service.scan_intents(db)
     confirmation = db.query(PendingConfirmation).filter_by(kind="start_task").one()
+    # The question is held for a moment to let Hermes' own marker arrive first.
+    assert confirmation.status == "held"
+
+    confirmation.payload = {**(confirmation.payload or {}), "hold_until": now - 1}
+    db.commit()
+    assert intent_service.release_held_questions(db) == 1
+    assert confirmation.status == "pending"
 
     db.add(
         MessageCache(

@@ -84,10 +84,11 @@ def test_outputs_dropped_in_the_bucket_are_filed_and_registered(db, tmp_path):
 
     result = task_outputs.file_stray_outputs(db, now=now)
 
-    assert result["moved"] == 2 and result["registered"] == 1
+    assert result["moved"] == 1 and result["registered"] == 1
     folder = ensure_task_folder(db, task)
     assert (folder / "报告_v1.0.html").is_file()
-    assert (folder / "Readme.md").is_file()
+    # A note about the bucket itself is not something the task produced.
+    assert (_bucket(tmp_path) / "Readme.md").is_file()
     assert old.is_file() and not (folder / "很久以前的文件.html").exists()
     registered = db.query(Deliverable).filter_by(task_id=task.id).all()
     assert [item.title for item in registered] == ["报告_v1.0.html"]
@@ -181,3 +182,74 @@ def test_files_of_the_turn_join_the_task_the_marker_creates(db, tmp_path, monkey
     assert (ensure_task_folder(db, task) / "安全方案.html").is_file()
     assert not (_bucket(tmp_path) / "安全方案.html").exists()
     assert db.query(Deliverable).filter_by(task_id=task.id).count() == 1
+
+
+def test_an_entry_registered_by_another_task_is_left_alone(db, tmp_path):
+    _root(db, tmp_path)
+    now = time.time()
+    _message(db, 5001, now - 900)
+    _message(db, 5002, now - 600)
+    earlier = _task(db, "先建的任务", 5001, now - 800)
+    later = _task(db, "后建的任务", 5002, now - 500)
+    shared = _bucket(tmp_path) / "共用素材"
+    _write(shared / "素材.html", now - 300)
+    db.add(Deliverable(task_id=earlier.id, title="素材.html", path_or_url=str(shared / "素材.html")))
+    db.commit()
+
+    result = task_outputs.file_stray_outputs(db, now=now)
+
+    assert result["moved"] == 0
+    assert (shared / "素材.html").is_file()
+    assert db.query(Deliverable).filter_by(task_id=later.id).count() == 0
+
+
+def test_a_deliverable_follows_its_file_when_the_folder_is_renamed(db, tmp_path):
+    _root(db, tmp_path)
+    now = time.time()
+    _message(db, 5001, now - 600)
+    task = _task(db, "目录改名测试", 5001, now - 500)
+    folder = ensure_task_folder(db, task)
+    document = folder / "技术文件_v1.0.docx"
+    _write(document, now - 100)
+    db.add(
+        Deliverable(
+            task_id=task.id,
+            title="技术文件_v1.0.docx",
+            path_or_url=str(tmp_path / "documents" / "T0001-旧名字" / "技术文件_v1.0.docx"),
+        )
+    )
+    db.commit()
+
+    task_outputs.file_stray_outputs(db, now=now)
+
+    item = db.query(Deliverable).filter_by(task_id=task.id).one()
+    assert item.path_or_url == str(document) and item.exists_flag is True
+    assert db.query(Deliverable).filter_by(task_id=task.id).count() == 1
+
+
+def test_a_replayed_summary_does_not_move_when_the_work_began(db, tmp_path):
+    _root(db, tmp_path)
+    now = time.time()
+    _message(db, 5001, now - 600)
+    db.add(
+        MessageCache(
+            hermes_message_id=5002,
+            session_id="session-x",
+            role="user",
+            content="[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted …",
+            content_hash="hash-compaction",
+            timestamp=now - 5 * 86_400,
+        )
+    )
+    db.commit()
+    task = _task(db, "压缩摘要测试", 5001, now - 500)
+    task.source_message_ids = [5001, 5002]
+    db.commit()
+
+    assert abs(task_outputs.task_start(db, task) - (now - 600)) < 1
+
+    old = _bucket(tmp_path) / "很久以前的东西.html"
+    _write(old, now - 4 * 86_400)
+    assert task_outputs.file_stray_outputs(db, now=now)["moved"] == 0
+    assert old.is_file()
+

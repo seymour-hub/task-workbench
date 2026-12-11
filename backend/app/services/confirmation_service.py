@@ -24,7 +24,7 @@ from ..models import (
 )
 from .notify_service import send_text
 from .task_codes import next_task_code
-from .task_folders import ensure_task_folder
+from .task_folders import ensure_task_folder, task_folder_name
 from .task_link_service import (
     apply_pending_inbox_to_task,
     chat_id_for_session,
@@ -139,6 +139,73 @@ def _concise_title(title: str, limit: int = 40) -> str:
     return head.rstrip("，,。；;、 ")
 
 
+def _marker_task(db: Session, payload: dict) -> Task | None:
+    """A task that Hermes' own START/ADD marker already created for this instruction.
+
+    The user's answer to a start question can arrive after the marker was
+    processed. The marker answered this instruction or the reply to it, so it
+    created the same task.
+    """
+    chat_id = payload.get("chat_id")
+    ids = [int(value) for value in (payload.get("message_ids") or []) if value]
+    # Another marker never reuses a task through this path: several markers
+    # in one reply are several tasks.
+    if not chat_id or not ids or payload.get("agent_marker"):
+        return None
+    source_id = min(ids)
+    for row in db.scalars(
+        select(PendingConfirmation)
+        .where(
+            PendingConfirmation.kind == "start_task",
+            PendingConfirmation.status == "confirmed",
+            PendingConfirmation.created_at >= time.time() - 30 * 60,
+        )
+        .order_by(PendingConfirmation.id.desc())
+    ):
+        data = row.payload or {}
+        if not data.get("agent_marker") or data.get("chat_id") != chat_id:
+            continue
+        marker_ids = [int(value) for value in (data.get("message_ids") or []) if value]
+        if not marker_ids or min(marker_ids) < source_id:
+            continue
+        task = db.get(Task, int(data.get("task_id") or 0))
+        if task is not None and task.deleted_at is None:
+            return task
+    return None
+
+
+def adopt_marker_title(db: Session, task: Task, title: str) -> bool:
+    """Hermes' own name for the work replaces the sentence a task was created
+    from, while the task is new. A folder that is still empty follows."""
+    title = _concise_title(title)
+    current = (task.title or "").strip()
+    sentence = len(current) > 24 or any(mark in current for mark in "，。；;，,")
+    if (
+        not title
+        or len(title) >= len(current)
+        or not sentence
+        or time.time() - (task.created_at or time.time()) > 900
+    ):
+        return False
+    previous = current
+    task.title = title
+    task.fingerprint = normalize_title(title)
+    folder = ensure_task_folder(db, task)
+    if folder is not None and not any(folder.iterdir()):
+        renamed = folder.with_name(task_folder_name(task))
+        if not renamed.exists():
+            folder.rename(renamed)
+    db.add(
+        TaskEvent(
+            task_id=task.id,
+            type="note",
+            note=f"采用标记标题：{previous} → {title}",
+            actor="ai",
+        )
+    )
+    return True
+
+
 def _file_outputs(db: Session) -> dict[str, int]:
     """Hermes writes the files before the task has a folder; file them now."""
     from .task_outputs import file_stray_outputs
@@ -173,6 +240,8 @@ def _create_task_from_start(
             candidate = db.get(Task, similar_id)
             if candidate is not None and candidate.deleted_at is None:
                 duplicate = candidate
+    if duplicate is None:
+        duplicate = _marker_task(db, payload)
     if duplicate:
         message_ids = payload.get("message_ids") or []
         duplicate.source_message_ids = list(
@@ -435,6 +504,12 @@ def resolve_confirmation(
         confirmation.status = "confirmed"
         confirmation.resolved_at = time.time()
         confirmation.reply_text = text[:500]
+        # A START marker that answers this 「加入」 joins this task.
+        confirmation.payload = {
+            **(confirmation.payload or {}),
+            "task_id": task.id,
+            "code": task.code,
+        }
         db.flush()
         link_unlinked_segments(db)
         return {"ok": True, "action": "created", "task_id": task.id, "code": task.code}

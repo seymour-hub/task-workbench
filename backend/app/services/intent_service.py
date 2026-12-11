@@ -24,10 +24,17 @@ from ..models import (
     TaskEvent,
 )
 from .notify_service import send_text
+from .task_folders import ensure_task_folder
 from .task_link_service import active_tasks_for_chat, chat_id_for_session
 from .task_restart import find_restart_code, restart_task
 
 logger = logging.getLogger(__name__)
+
+# A start question waits this long for Hermes' own START marker before it is asked.
+QUESTION_HOLD_SECONDS = 50
+# How long a start confirmation and a START marker can be apart and still be
+# recognised as the same piece of work.
+QUESTION_LINK_SECONDS = 30 * 60
 
 EXPLICIT_START = re.compile(
     r"^\s*(?:\d+[.)、]\s*)?(?:开始|新建|创建|新增)任务\s*[:：]\s*(.+)"
@@ -342,18 +349,35 @@ def _new_code(db: Session) -> str:
 
 
 def create_confirmation(
-    db: Session, kind: str, payload: dict[str, Any], question: str
+    db: Session,
+    kind: str,
+    payload: dict[str, Any],
+    question: str,
+    *,
+    hold: float | None = None,
 ) -> PendingConfirmation:
     confirmation = PendingConfirmation(
         code=_new_code(db),
         kind=kind,
         payload=payload,
-        status="pending",
+        status="held" if hold else "pending",
         created_at=time.time(),
         expires_at=time.time() + 86_400,
     )
     db.add(confirmation)
     db.flush()
+    if hold:
+        # Held back so that Hermes' own marker for the same instruction can
+        # create the task first; release_held_questions asks it later.
+        confirmation.payload = {
+            **payload,
+            "hold_until": time.time() + hold,
+            "question": question,
+            "question_sent": False,
+            "question_error": None,
+        }
+        db.flush()
+        return confirmation
     text = f"{question}\n编号：#{confirmation.code}"
     send_result = send_text(
         db,
@@ -379,6 +403,99 @@ def _start_question(title: str) -> str:
     )
 
 
+def release_held_questions(db: Session) -> int:
+    """Ask the questions that were held back and are still unanswered.
+
+    A question is held for a short while after the instruction, because
+    Hermes usually answers the instruction with a START marker of its own,
+    which creates the task without a question. Only when no marker shows up
+    is the user asked.
+    """
+    now = time.time()
+    released = 0
+    for confirmation in db.scalars(
+        select(PendingConfirmation).where(
+            PendingConfirmation.kind == "start_task",
+            PendingConfirmation.status == "held",
+        )
+    ):
+        data = confirmation.payload or {}
+        if float(data.get("hold_until") or 0) > now:
+            continue
+        if now - (confirmation.created_at or now) > 600:
+            confirmation.status = "expired"
+            confirmation.resolved_at = now
+            continue
+        confirmation.status = "pending"
+        question = str(data.get("question") or _start_question(str(data.get("title") or "")))
+        result = send_text(
+            db,
+            f"{question}\n编号：#{confirmation.code}",
+            kind="task_confirm",
+            title="任务确认",
+        ) or {}
+        confirmation.payload = {
+            **data,
+            "question_sent": bool(result.get("ok")),
+            "question_error": result.get("error"),
+        }
+        released += 1
+    db.flush()
+    return released
+
+
+def _same_reply(left: str, right: str) -> bool:
+    def squeeze(value: str) -> str:
+        return re.sub(r"[\s，,。.!！]+", "", (value or "").lower())
+
+    one, other = squeeze(left), squeeze(right)
+    return bool(one) and bool(other) and (
+        one == other or one.startswith(other) or other.startswith(one)
+    )
+
+
+def _confirmation_of_marker(
+    db: Session, chat_id: str | None, trigger: MessageCache | None
+) -> PendingConfirmation | None:
+    """The start confirmation that a START/ADD marker belongs to.
+
+    Hermes emits the marker either in its answer to the instruction itself or
+    in its answer to the user's 「加入」. Either way it is the same piece of
+    work as the task that confirmation asks about or has already created.
+    """
+    if not chat_id:
+        return None
+    trigger_text = unwrap_user_text(trigger.content) if trigger is not None else ""
+    from .confirmation_service import _decision_of
+    affirmative = bool(trigger_text) and _decision_of(trigger_text, "start_task") == "yes"
+    since = time.time() - QUESTION_LINK_SECONDS
+    for row in db.scalars(
+        select(PendingConfirmation)
+        .where(
+            PendingConfirmation.kind == "start_task",
+            PendingConfirmation.status.in_(["pending", "held", "confirmed"]),
+            PendingConfirmation.created_at >= since,
+        )
+        .order_by(PendingConfirmation.id.desc())
+    ):
+        data = row.payload or {}
+        if data.get("agent_marker") or data.get("chat_id") != chat_id:
+            continue
+        ids = [int(value) for value in (data.get("message_ids") or []) if value]
+        if trigger is not None and trigger.hermes_message_id in ids:
+            return row
+        reply = row.reply_text or ""
+        if (
+            affirmative
+            and row.status == "confirmed"
+            and reply
+            and reply != "auto (agent marker)"
+            and _same_reply(reply, trigger_text)
+        ):
+            return row
+    return None
+
+
 def _complete_question(title: str) -> str:
     return (
         "✅ 确认完成任务\n"
@@ -391,6 +508,7 @@ def scan_intents(
     db: Session, *, limit: int = 30, since: float | None = None
 ) -> dict[str, Any]:
     cursor = _ensure_cursor(db, "intent_cursor.message_id")
+    release_held_questions(db)
     statement = (
         select(MessageCache)
         .join(SessionCache, SessionCache.id == MessageCache.session_id)
@@ -448,7 +566,7 @@ def scan_intents(
         db.scalars(
             select(PendingConfirmation).where(
                 PendingConfirmation.kind == "start_task",
-                PendingConfirmation.status == "pending",
+                PendingConfirmation.status.in_(["pending", "held"]),
             )
         )
     )
@@ -626,6 +744,7 @@ def scan_intents(
                     "confidence": confidence,
                 },
                 _start_question(title),
+                hold=QUESTION_HOLD_SECONDS,
             )
             mark(message.hermes_message_id, "start_task")
             if message.content_hash:
@@ -784,7 +903,7 @@ def scan_agent_markers(
         db.scalars(
             select(PendingConfirmation).where(
                 PendingConfirmation.kind == "start_task",
-                PendingConfirmation.status == "pending",
+                PendingConfirmation.status.in_(["pending", "held"]),
             )
         )
     )
@@ -797,18 +916,26 @@ def scan_agent_markers(
         )
     )
 
-    starts = completes = reused = restarts = 0
-    created: list[dict[str, Any]] = []
-    finished: list[dict[str, Any]] = []
+    starts = completes = reused = restarts = linked_total = 0
     max_seen = cursor
 
     def mark(message_id: int, value: str) -> None:
         db.add(ProcessedIntent(message_id=message_id, intent=value))
 
-    from .confirmation_service import _complete_task, _create_task_from_start
+    from .confirmation_service import (
+        _complete_task,
+        _create_task_from_start,
+        _decision_of,
+        _mark_segment_linked,
+        adopt_marker_title,
+    )
 
     for message in messages:
         max_seen = max(max_seen, message.hermes_message_id)
+        # One summary per message: what the previous message announced is dropped.
+        created: list[dict[str, Any]] = []
+        finished: list[dict[str, Any]] = []
+        linked: list[dict[str, Any]] = []
         if is_context_compaction(message.content):
             mark(message.hermes_message_id, "compaction_reference")
             continue
@@ -822,14 +949,19 @@ def scan_agent_markers(
 
         chat_id = chat_id_for_session(db, message.session_id)
         active = active_tasks_for_chat(db, chat_id)
+        # The user message this reply answers: by time, not by id (replayed and
+        # compacted turns are stored out of id order), and never a compaction
+        # summary.
         previous = db.scalar(
             select(MessageCache)
             .where(
                 MessageCache.session_id == message.session_id,
                 MessageCache.role == "user",
-                MessageCache.hermes_message_id < message.hermes_message_id,
+                MessageCache.hermes_message_id != message.hermes_message_id,
+                MessageCache.timestamp <= (message.timestamp or time.time()) + 1,
+                ~MessageCache.content.like("[CONTEXT COMPACTION%"),
             )
-            .order_by(MessageCache.hermes_message_id.desc())
+            .order_by(MessageCache.timestamp.desc(), MessageCache.hermes_message_id.desc())
             .limit(1)
         )
         message_ids = (
@@ -868,6 +1000,35 @@ def scan_agent_markers(
                             active.append(restarted)
                         restarts += 1
                         continue
+                related = _confirmation_of_marker(db, chat_id, previous)
+                if related is not None and related.status == "confirmed":
+                    existing = db.get(
+                        Task, int((related.payload or {}).get("task_id") or 0)
+                    )
+                    if existing is not None and existing.deleted_at is None:
+                        # Said once: a later marker for the same work (an ADD
+                        # repeating the START) is filed without a new message.
+                        announced = bool((related.payload or {}).get("marker_linked"))
+                        if not announced:
+                            related.payload = {
+                                **(related.payload or {}),
+                                "marker_linked": True,
+                            }
+                            adopt_marker_title(db, existing, title)
+                            _mark_segment_linked(
+                                db, existing, message.session_id, message.hermes_message_id
+                            )
+                            linked.append(
+                                {
+                                    "code": existing.code,
+                                    "title": existing.title,
+                                    "folder": str(ensure_task_folder(db, existing) or ""),
+                                }
+                            )
+                        if all(item.id != existing.id for item in active):
+                            active.append(existing)
+                        reused += 1
+                        continue
                 if any(similarity(title, task.title) >= 75 for task in active):
                     continue
                 excerpt = _marker_section(message.content or "", title)
@@ -902,10 +1063,14 @@ def scan_agent_markers(
                 # The marker already created the task; a pending question for
                 # the same work would only make the user confirm twice.
                 for item in pending_starts:
-                    if item.status != "pending":
+                    if item.status not in {"pending", "held"}:
                         continue
                     item_title = str((item.payload or {}).get("title") or "")
-                    if similarity(title, item_title) >= 75:
+                    if (
+                        related is not None
+                        and item.id == related.id
+                        or similarity(title, item_title) >= 75
+                    ):
                         item.status = "rejected"
                         item.resolved_at = time.time()
                         item.reply_text = "已由任务标记自动建单"
@@ -969,7 +1134,9 @@ def scan_agent_markers(
                 completes += 1
                 finished.append({"code": task.code, "title": task.title})
 
-        if created or finished:
+        if linked:
+            linked_total += len(linked)
+        if created or finished or linked:
             lines = ["✅ 工作台已同步"]
             for item in created:
                 lines.append(f"新增 {item['code']}《{item['title']}》")
@@ -977,11 +1144,15 @@ def scan_agent_markers(
                     lines.append(f"📁 {item['folder']}")
                 if item.get("filed"):
                     lines.append(f"已归档 {item['filed']} 个产出文件")
+            for item in linked:
+                lines.append(f"{item['code']}《{item['title']}》（开始标记已归入）")
+                if item.get("folder"):
+                    lines.append(f"📁 {item['folder']}")
             for item in finished:
                 lines.append(f"完成 {item['code']}《{item['title']}》")
             send_text(
                 db,
-                "\\n".join(lines),
+                "\n".join(lines),
                 kind="task_confirm",
                 title="任务已同步",
             )
@@ -999,5 +1170,6 @@ def scan_agent_markers(
         "completes": completes,
         "reused": reused,
         "restarts": restarts,
+        "linked": linked_total,
         "questions": [],
     }

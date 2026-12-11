@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -34,6 +35,8 @@ AUTO_EXTENSIONS = {
     ".html", ".htm", ".pptx", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".mp4",
 }
 PROCESS_WORDS = ("preview", "预览", "archive", "备份", "过程", "草图", "截图", "样图")
+# A note about a bucket or a folder, not something the task produced.
+NOTE_FILE = re.compile(r"^(?:_?readme|说明)", re.IGNORECASE)
 LOOKBACK_SECONDS = 7 * 86_400
 RECENT_SECONDS = 48 * 3600
 # A task that never reports an end only owns outputs from its first hours.
@@ -64,10 +67,15 @@ def stray_buckets(db: Session) -> list[Path]:
 def task_start(db: Session, task: Task) -> float:
     """When the work behind a task began: its earliest source message."""
     ids = [int(value) for value in (task.source_message_ids or []) if value]
+    # A compaction summary is replayed with the time of the text it summarises,
+    # so it must not decide when the work behind a task began.
     stamps = [
         value
         for value in db.scalars(
-            select(MessageCache.timestamp).where(MessageCache.hermes_message_id.in_(ids))
+            select(MessageCache.timestamp).where(
+                MessageCache.hermes_message_id.in_(ids),
+                ~MessageCache.content.like("[CONTEXT COMPACTION%"),
+            )
         )
         if value
     ] if ids else []
@@ -83,12 +91,12 @@ def _inside(path: str, folder: Path) -> bool:
 
 def _claimed_elsewhere(db: Session, entry: Path, task_id: int) -> bool:
     """A deliverable of another task already points into this entry."""
-    for row in db.scalars(
+    for owner_id, path in db.execute(
         select(Deliverable.task_id, Deliverable.path_or_url).where(
             Deliverable.task_id != task_id
         )
     ):
-        if row.path_or_url and _inside(row.path_or_url, entry):
+        if path and _inside(path, entry):
             return True
     return False
 
@@ -136,6 +144,25 @@ def _auto_deliverable(folder: Path, path: Path) -> bool:
             return False
     info = classify_deliverable(str(path), name)
     return bool(info["ok"]) and not info["is_intermediate"]
+
+
+def _relink_moved(db: Session, task: Task) -> int:
+    """Point a deliverable at its file again after the task folder was renamed
+    or the file moved within it (same file name, new location)."""
+    folder = ensure_task_folder(db, task)
+    if folder is None:
+        return 0
+    fixed = 0
+    for item in db.scalars(select(Deliverable).where(Deliverable.task_id == task.id)):
+        current = item.path_or_url or ""
+        if not current or os.path.exists(current):
+            continue
+        candidate = folder / Path(current).name
+        if candidate.is_file():
+            item.path_or_url = str(candidate)
+            item.exists_flag = True
+            fixed += 1
+    return fixed
 
 
 def _register(db: Session, root: DeliverableRoot, task: Task, since: float) -> int:
@@ -216,7 +243,7 @@ def file_stray_outputs(db: Session, *, now: float | None = None) -> dict[str, in
     touched: set[int] = set()
     for bucket in stray_buckets(db):
         for entry in sorted(bucket.iterdir(), key=lambda item: item.stat().st_mtime if item.exists() else 0):
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or NOTE_FILE.match(entry.name):
                 continue
             try:
                 modified = entry.stat().st_mtime
@@ -258,6 +285,7 @@ def file_stray_outputs(db: Session, *, now: float | None = None) -> dict[str, in
     db.flush()
     for task, start, end in windows:
         if task.id in touched or end >= now - RECENT_SECONDS:
+            _relink_moved(db, task)
             result["registered"] += _register(db, root, task, start)
     return result
 
